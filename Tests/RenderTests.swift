@@ -119,6 +119,44 @@ final class RenderTests: XCTestCase {
         XCTAssertTrue(layer.isReadyForDisplay)
         XCTAssertGreaterThan(player.currentTime().seconds, 0.1)
     }
+    private func noiseFixture() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 88200))
+        pcm.frameLength = 88200
+        let samples = try XCTUnwrap(pcm.floatChannelData)[0]
+        var random: UInt32 = 7093
+        for i in 0..<88200 {
+            random = random &* 1_664_525 &+ 1_013_904_223
+            samples[i] = (25000..<58000).contains(i) ? 0 : (Float(random >> 16) / 65535.0 - 0.5) * 0.18
+        }
+        try file.write(from: pcm)
+        return url
+    }
+    func testMixedAudioAndTranscode() async throws {
+        let (m, sample) = try await fixture()
+        defer { clean(m) }
+        let bed = try await Inspector.ingest(try noiseFixture(), temporary: true, audio: true, title: "Noise check")
+        defer { clean(bed) }
+        XCTAssertGreaterThan(bed.peaks.count, 80)
+        XCTAssertEqual(AutoCut.silence(bed, pause: 0.4, threshold: -38).count, 1)
+        var p = sample
+        p.layers.append(Layer(kind: .audio, start: 0, length: p.duration, media: bed.id, volume: 0.55))
+        let movie = try await Composer.make(p, media: [m.id: m, bed.id: bed], short: 540, fps: 24)
+        let encoder = Encoder()
+        let mp4 = try await encoder.write(movie, spec: ExportSpec(short: 540, fps: 24)) { _ in }
+        defer { try? FileManager.default.removeItem(at: mp4) }
+        let result = AVURLAsset(url: mp4)
+        let audio = try await result.loadTracks(withMediaType: .audio)
+        let picture = try await result.loadTracks(withMediaType: .video)
+        XCTAssertEqual(audio.count, 1)
+        XCTAssertEqual(picture.count, 1)
+        let aac = try await Encoder.writeAudio(movie)
+        defer { try? FileManager.default.removeItem(at: aac) }
+        let duration = try await AVURLAsset(url: aac).load(.duration)
+        XCTAssertEqual(duration.seconds, p.duration, accuracy: 0.14)
+    }
     func testCancelledRender() async throws {
         let (m, p) = try await fixture()
         defer { clean(m) }
@@ -145,8 +183,40 @@ final class RenderTests: XCTestCase {
         }
     }
     @MainActor func testHomeLayout() async throws {
-        let surface = Studio().environmentObject(Library()).environmentObject(Assistant()).preferredColorScheme(.dark)
-        let controller = UIHostingController(rootView: surface)
+        let surface = Studio().environmentObject(Library()).environmentObject(Assistant())
+        try await capture(surface, named: "first-run")
+    }
+    @MainActor func testEditingControls() async throws {
+        let url = try await sampleMovie()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let library = Library()
+        let imported = await library.fromFiles([url], audio: false)
+        let clip = try XCTUnwrap(imported.first)
+        defer { library.remove(clip) }
+        let project = Project(
+            name: "Studio session", clips: [Clip(source: clip.id, input: 0, output: 1.8)],
+            layers: [Layer(kind: .text, start: 0, length: 1.2, text: "On device")])
+        let ai = Assistant()
+        let session = EditSession(project: project, library: library)
+        session.time = 0.7
+        session.split()
+        XCTAssertEqual(session.project.clips.count, 2)
+        session.undo()
+        XCTAssertEqual(session.project.clips.count, 1)
+        session.redo()
+        XCTAssertEqual(session.project.clips.count, 2)
+        XCTAssertEqual(session.time, 0.7, accuracy: 0.03)
+        session.close()
+        library.deleteProjects([project.id])
+        let editor = Editor(project: project, library: library).environmentObject(library).environmentObject(ai)
+        try await capture(editor, named: "timeline")
+        try await capture(
+            CaptionPanel(session: session).environmentObject(library).environmentObject(ai), named: "caption-styles")
+        try await capture(
+            ExportPanel(session: session).environmentObject(library).environmentObject(ai), named: "export-options")
+    }
+    @MainActor private func capture<Content: View>(_ surface: Content, named name: String) async throws {
+        let controller = UIHostingController(rootView: surface.preferredColorScheme(.dark).tint(.iris))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let host = UIWindow(windowScene: scene)
         host.rootViewController = controller
@@ -159,7 +229,7 @@ final class RenderTests: XCTestCase {
             view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
         }
         let attachment = XCTAttachment(image: image)
-        attachment.name = "first-run"
+        attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
